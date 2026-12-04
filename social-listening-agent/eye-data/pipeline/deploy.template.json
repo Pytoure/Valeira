@@ -1,0 +1,34 @@
+{
+  "serviceName": "__SERVICE_NAME__",
+  "containers": {
+    "app": {
+      "image": "__IMAGE_REF__",
+      "ports": {
+        "8080": "HTTP"
+      },
+      "environment": {
+        "BRIGHTDATA_API_TOKEN": "__BRIGHTDATA_API_TOKEN__",
+        "BRIGHTDATA_SERP_ZONE": "__BRIGHTDATA_SERP_ZONE__",
+        "BRIGHTDATA_UNLOCKER_ZONE": "__BRIGHTDATA_UNLOCKER_ZONE__",
+        "LLM_API_KEY": "__LLM_API_KEY__",
+        "LLM_BASE_URL": "__LLM_BASE_URL__",
+        "LLM_MODEL": "__LLM_MODEL__",
+        "LLM_MODEL_PLAN": "__LLM_MODEL_PLAN__",
+        "LLM_MODEL_GUARDRAILS": "__LLM_MODEL_GUARDRAILS__",
+        "DATABASE_URL": "__DATABASE_URL__"
+      }
+    }
+  },
+  "publicEndpoint": {
+    "containerName": "app",
+    "containerPort": 8080,
+    "healthCheck": {
+      "path": "/openapi.json",
+      "successCodes": "200-499",
+      "healthyThreshold": 2,
+      "unhealthyThreshold": 2,
+      "timeoutSeconds": 10,
+      "intervalSeconds": 30
+    }
+  }
+}

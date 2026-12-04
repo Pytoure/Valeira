@@ -1,0 +1,68 @@
+# ────────── Secrets (CRITICAL — never commit) ──────────
+.env
+.env.*
+!.env.example
+!.env.*.example
+!.env.aws-demo.example
+**/.env
+**/.env.*
+!**/.env.example
+!**/.env.*.example
+!**/.env.aws-demo.example
+
+# Lightsail deploy artifacts
+eye-data/pipeline/.env.aws-demo
+eye-data/pipeline/deploy.json
+eye-data/pipeline/corp-ca.crt
+
+# Personal backups — never commit (kept locally for reference only)
+*.bak
+
+# Local working docs (specs/plans stay local, not committed)
+docs/
+
+# ────────── Python ──────────
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.egg-info/
+build/
+dist/
+
+# ────────── Node / Next.js ──────────
+node_modules/
+.next/
+out/
+.turbo/
+*.tsbuildinfo
+.vercel/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# ────────── Editors / OS ──────────
+.DS_Store
+.vscode/
+.idea/
+*.swp
+*.swo
+Thumbs.db
+
+# ────────── Logs / temp ──────────
+*.log
+tmp/
+.cache/
+
+# ────────── Other projects kept locally (carried over from old gitignore) ──────────
+NeMo/
+NemoClaw/
+brightdata-mcp/
+market-terminal/
+retail-shopping-assistant/
+tech-analyst/

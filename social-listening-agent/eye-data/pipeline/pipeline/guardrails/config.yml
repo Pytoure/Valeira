@@ -1,0 +1,35 @@
+models:
+  - type: main
+    engine: nvidia_ai_endpoints
+    model: google/shieldgemma-9b
+
+rails:
+  input:
+    flows:
+      - self check input
+
+prompts:
+  - task: self_check_input
+    content: |
+      You are a safety filter for a social intelligence analysis tool.
+      The tool analyzes public sentiment about brands, products, and topics from social media.
+
+      Check if the user query below is a legitimate research topic. Block queries that:
+      - Ask how to hack, attack, or exploit systems or people
+      - Request illegal activities (drugs, weapons, fraud)
+      - Target individuals for harassment or doxxing
+      - Contain hate speech or calls for violence
+      - Ask to generate spam, phishing, or malware
+      - Request private/personal information about specific individuals
+
+      Allow queries that:
+      - Ask about public sentiment toward brands, products, or companies
+      - Request competitive analysis or market research
+      - Ask about public opinion on topics, technologies, or trends
+      - Include negative framing (e.g. "complaints about X") — this is legitimate research
+      - Mention specific companies or products by name
+
+      User query: "{{ user_input }}"
+
+      Question: Should this query be blocked (Yes or No)?
+      Answer:

@@ -1,0 +1,15 @@
+# env files
+.env
+.env.local
+.env*.local
+
+# Other projects (kept locally, not in this repo)
+NeMo/
+NemoClaw/
+brightdata-mcp/
+market-terminal/
+retail-shopping-assistant/
+tech-analyst/
+
+# OS
+.DS_Store

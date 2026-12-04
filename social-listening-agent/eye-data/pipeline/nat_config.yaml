@@ -1,0 +1,62 @@
+# NeMo Agent Toolkit workflow configuration
+# Wraps the LangGraph social intelligence pipeline for NAT serving.
+#
+# Run with (from pipeline/ dir):
+#   nat serve --config_file nat_config.yaml --port 8001
+#
+# This provides an OpenAI-compatible /v1/chat/completions endpoint + built-in UI.
+
+workflow:
+  _type: langgraph_wrapper
+  description: "Eye Data social intelligence pipeline — analyzes public sentiment across Reddit, X, and LinkedIn."
+  dependencies:
+    - /app
+  graph: /app/pipeline/graph/nat_adapter.py:agent
+
+general:
+  front_end:
+    _type: fastapi
+    workflow:
+      method: POST
+      description: "Execute the Eye Data NAT workflow"
+      path: /v1/workflow
+      websocket_path: /websocket
+      openai_api_path: /v1/chat
+      openai_api_v1_path: /v1/chat/completions
+      legacy_path: /generate
+      legacy_openai_api_path: /chat
+    step_adaptor:
+      mode: custom
+      custom_event_types:
+        - CUSTOM_START
+        - CUSTOM_END
+
+# ── Observability ────────────────────────────────────────────────────
+# NAT auto-instruments all LLM calls with OpenTelemetry spans.
+# Supported exporters: otelcollector, langfuse, langsmith, phoenix, patronus, galileo, dbnl
+#
+# To enable, uncomment one of the tracing configs below and set credentials.
+# No code changes needed — NAT instruments ChatNVIDIA calls via its middleware.
+
+# Option 1: Generic OTEL Collector (Jaeger, Grafana Tempo, etc.)
+# tracing:
+#   otel:
+#     _type: otelcollector
+#     project: eye-data-pipeline
+#     endpoint: http://localhost:4318/v1/traces
+
+# Option 2: Langfuse (hosted or self-hosted)
+# tracing:
+#   langfuse:
+#     _type: langfuse
+#     endpoint: https://cloud.langfuse.com/api/public/otel/v1/traces
+#     public_key: pk-lf-...
+#     secret_key: sk-lf-...
+
+# Option 3: Langsmith
+# tracing:
+#   langsmith:
+#     _type: langsmith
+#     project: eye-data-pipeline
+#     endpoint: https://api.smith.langchain.com/otel/v1/traces
+#     api_key: ls-...

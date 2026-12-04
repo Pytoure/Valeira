@@ -1,0 +1,17 @@
+.venv/
+__pycache__/
+**/__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.ruff_cache/
+.env
+.env.*
+!.env.aws-demo.example
+tests/
+scripts/
+*.log
+.git/
+
+# corp-ca.crt is intentionally NOT excluded — deploy.sh stages it here when
+# building behind a corporate SSL proxy. It is removed by deploy.sh's EXIT trap.

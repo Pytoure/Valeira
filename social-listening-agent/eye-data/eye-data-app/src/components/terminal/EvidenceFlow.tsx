@@ -1,0 +1,880 @@
+'use client';
+
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ArrowRight, ArrowRightLeft, Layers } from 'lucide-react';
+
+import { cn } from '@/lib/utils';
+import { Badge } from '@/components/ui/Badge';
+import type { GraphEdge, GraphNode, NodeType } from '@/components/terminal/types';
+
+type NodePos = {
+  x: number;
+  y: number;
+  left: number;
+  right: number;
+  top: number;
+  bottom: number;
+};
+
+type FlowDebugWindow = Window & { __FLOW_DEBUG__?: boolean };
+
+function flowDebug(event: string, payload: Record<string, unknown>) {
+  if (typeof window === 'undefined') return;
+  const w = window as FlowDebugWindow;
+  if (!w.__FLOW_DEBUG__) return;
+  console.info(`[EvidenceFlow] ${event}`, payload);
+}
+
+function toneForNode(type: NodeType) {
+  if (type === 'asset')
+    return { bg: 'bg-[rgba(0,102,255,0.14)]', border: 'border-[rgba(0,102,255,0.35)]', text: 'text-[rgba(153,197,255,0.95)]' };
+  if (type === 'event')
+    return { bg: 'bg-[rgba(255,82,28,0.14)]', border: 'border-[rgba(255,82,28,0.35)]', text: 'text-[rgba(255,205,185,0.95)]' };
+  if (type === 'entity')
+    return { bg: 'bg-[rgba(20,184,166,0.14)]', border: 'border-[rgba(20,184,166,0.35)]', text: 'text-[rgba(167,243,235,0.95)]' };
+  if (type === 'media')
+    return { bg: 'bg-[rgba(255,188,92,0.14)]', border: 'border-[rgba(255,188,92,0.35)]', text: 'text-[rgba(255,225,168,0.95)]' };
+  return { bg: 'bg-white/5', border: 'border-white/10', text: 'text-white/70' };
+}
+
+function edgeStroke(edge: GraphEdge) {
+  if (edge.type === 'mentions') return 'rgba(255,255,255,0.18)';
+  if (edge.type === 'co_moves') return 'rgba(0,102,255,0.34)';
+  if (edge.type === 'hypothesis') return 'rgba(255,82,28,0.34)';
+  return 'rgba(20,184,166,0.28)';
+}
+
+function edgeConfidence(edge: GraphEdge) {
+  const c = Number(edge.confidence || 0);
+  if (!Number.isFinite(c)) return 0;
+  return Math.max(0, Math.min(1, c));
+}
+
+function edgeTypeLabel(type: GraphEdge['type']) {
+  if (type === 'co_moves') return 'co-moves';
+  if (type === 'same_story') return 'same-story';
+  return type;
+}
+
+function isLowSignalGroupLabel(label: string) {
+  const v = String(label || '').trim().toLowerCase();
+  if (!v) return false;
+  if (v === 'ungrouped') return true;
+  if (v === 'general noise') return true;
+  if (/^secondary narrative\s*\d+$/i.test(v)) return true;
+  if (/^narrative\s*\d+$/i.test(v)) return true;
+  return false;
+}
+
+const FLOW_COL_BY_TYPE: Partial<Record<NodeType, number>> = { event: 0, entity: 1 };
+
+function stableBucket(seed: string, mod: number) {
+  let h = 2166136261;
+  for (let i = 0; i < seed.length; i += 1) {
+    h ^= seed.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  const out = (h >>> 0) % Math.max(1, mod);
+  return Number.isFinite(out) ? out : 0;
+}
+
+export function EvidenceFlow({
+  nodes,
+  edges,
+  selected,
+  onSelectNode,
+  onSelectEdge,
+  onInspectNode,
+  className,
+  viewportClassName,
+}: {
+  nodes: GraphNode[];
+  edges: GraphEdge[];
+  selected: { nodeId: string | null; edgeId: string | null };
+  onSelectNode: (id: string | null) => void;
+  onSelectEdge: (id: string | null) => void;
+  onInspectNode?: (id: string) => void;
+  className?: string;
+  viewportClassName?: string;
+}) {
+  const viewportRef = useRef<HTMLDivElement | null>(null);
+  const contentRef = useRef<HTMLDivElement | null>(null);
+  const [size, setSize] = useState({ w: 980, h: 430 });
+  const [pos, setPos] = useState<Record<string, NodePos>>({});
+  const [hoveredEdgeId, setHoveredEdgeId] = useState<string | null>(null);
+
+  const updateCanvasSize = useCallback(() => {
+    const root = viewportRef.current;
+    if (!root) return;
+    const next = {
+      w: Math.max(320, Math.ceil(root.scrollWidth)),
+      h: Math.max(240, Math.ceil(root.scrollHeight)),
+    };
+    setSize((prev) => (prev.w === next.w && prev.h === next.h ? prev : next));
+  }, []);
+
+  const nodeById = useMemo(() => {
+    const m = new Map<string, GraphNode>();
+    nodes.forEach((n) => m.set(String(n.id), n));
+    return m;
+  }, [nodes]);
+
+  const degreeById = useMemo(() => {
+    const m = new Map<string, number>();
+    for (const e of edges) {
+      const a = String(e.from);
+      const b = String(e.to);
+      m.set(a, (m.get(a) || 0) + 1);
+      m.set(b, (m.get(b) || 0) + 1);
+    }
+    return m;
+  }, [edges]);
+
+  const flowModel = useMemo(() => {
+    const byType: Record<NodeType, GraphNode[]> = { source: [], event: [], asset: [], entity: [], media: [] };
+    for (const n of nodes) byType[n.type].push(n);
+
+    const eventToEntityWeights = new Map<string, Map<string, number>>();
+    const entityScore = new Map<string, number>();
+
+    for (const edge of edges) {
+      const from = nodeById.get(String(edge.from));
+      const to = nodeById.get(String(edge.to));
+      if (!from || !to) continue;
+      const isEventEntity =
+        (from.type === 'event' && to.type === 'entity') || (from.type === 'entity' && to.type === 'event');
+      if (!isEventEntity) continue;
+      const eventId = from.type === 'event' ? String(from.id) : String(to.id);
+      const entityId = from.type === 'entity' ? String(from.id) : String(to.id);
+      const boost = edge.type === 'same_story' ? 0.14 : edge.type === 'co_moves' ? 0.08 : edge.type === 'hypothesis' ? -0.04 : 0;
+      const weight = Math.max(0, edgeConfidence(edge) + boost);
+
+      const row = eventToEntityWeights.get(eventId) || new Map<string, number>();
+      row.set(entityId, (row.get(entityId) || 0) + weight);
+      eventToEntityWeights.set(eventId, row);
+      entityScore.set(entityId, (entityScore.get(entityId) || 0) + weight);
+    }
+
+    const entityItems = [...byType.entity].sort((a, b) => {
+      const aId = String(a.id);
+      const bId = String(b.id);
+      const byScore = (entityScore.get(bId) || 0) - (entityScore.get(aId) || 0);
+      if (Math.abs(byScore) > 1e-6) return byScore;
+      const byDegree = (degreeById.get(bId) || 0) - (degreeById.get(aId) || 0);
+      if (byDegree !== 0) return byDegree;
+      return a.label.localeCompare(b.label);
+    });
+    const entityOrder = new Map<string, number>();
+    entityItems.forEach((entity, idx) => entityOrder.set(String(entity.id), idx));
+
+    const eventPrimaryEntityById = new Map<string, string>();
+    const eventPrimaryEntityLabelById = new Map<string, string>();
+    for (const eventNode of byType.event) {
+      const eventId = String(eventNode.id);
+      const links = Array.from(eventToEntityWeights.get(eventId)?.entries() || []).sort((a, b) => b[1] - a[1]);
+      if (!links.length) continue;
+      const primaryId = links[0]?.[0];
+      if (!primaryId) continue;
+      eventPrimaryEntityById.set(eventId, primaryId);
+      const label = nodeById.get(primaryId)?.label;
+      if (label) eventPrimaryEntityLabelById.set(eventId, label);
+    }
+
+    const eventItems = [...byType.event].sort((a, b) => {
+      const aId = String(a.id);
+      const bId = String(b.id);
+      const aPrimary = eventPrimaryEntityById.get(aId);
+      const bPrimary = eventPrimaryEntityById.get(bId);
+      const aRank = aPrimary ? (entityOrder.get(aPrimary) ?? Number.MAX_SAFE_INTEGER) : Number.MAX_SAFE_INTEGER;
+      const bRank = bPrimary ? (entityOrder.get(bPrimary) ?? Number.MAX_SAFE_INTEGER) : Number.MAX_SAFE_INTEGER;
+      if (aRank !== bRank) return aRank - bRank;
+
+      const aWeight = aPrimary ? eventToEntityWeights.get(aId)?.get(aPrimary) || 0 : 0;
+      const bWeight = bPrimary ? eventToEntityWeights.get(bId)?.get(bPrimary) || 0 : 0;
+      if (Math.abs(bWeight - aWeight) > 1e-6) return bWeight - aWeight;
+
+      const byDegree = (degreeById.get(bId) || 0) - (degreeById.get(aId) || 0);
+      if (byDegree !== 0) return byDegree;
+      return a.label.localeCompare(b.label);
+    });
+
+    return {
+      cols: [
+        { type: 'event' as const, label: 'Evidence', icon: <ArrowRightLeft className="h-4 w-4" />, items: eventItems },
+        { type: 'entity' as const, label: 'Narratives', icon: <Layers className="h-4 w-4" />, items: entityItems },
+      ],
+      eventPrimaryEntityLabelById,
+    };
+  }, [degreeById, edges, nodeById, nodes]);
+  const cols = flowModel.cols;
+  const eventPrimaryEntityLabelById = flowModel.eventPrimaryEntityLabelById;
+
+  const drawEdges = useMemo(() => {
+    if (!edges.length || !nodes.length) return [];
+
+    // Keep one strongest edge per directed pair; duplicate links are visually noisy in lane view.
+    const byPair = new Map<string, GraphEdge>();
+    const sorted = [...edges]
+      .filter((edge) => {
+        const from = nodeById.get(String(edge.from));
+        const to = nodeById.get(String(edge.to));
+        if (!from || !to) return false;
+        return (from.type === 'event' && to.type === 'entity') || (from.type === 'entity' && to.type === 'event');
+      })
+      .sort((a, b) => edgeConfidence(b) - edgeConfidence(a));
+    for (const e of sorted) {
+      const from = String(e.from);
+      const to = String(e.to);
+      if (!from || !to || from === to) continue;
+      const pairKey = `${from}->${to}`;
+      if (!byPair.has(pairKey)) byPair.set(pairKey, e);
+    }
+
+    const unique = Array.from(byPair.values()).sort((a, b) => edgeConfidence(b) - edgeConfidence(a));
+    const outCount = new Map<string, number>();
+    const inCount = new Map<string, number>();
+    const picked: GraphEdge[] = [];
+
+    const maxDrawn = Math.max(16, Math.min(48, Math.round(nodes.length * 1.9)));
+    const perNodeCap = nodes.length > 20 ? 5 : 6;
+    const minConfidence = 0.24;
+
+    const take = (e: GraphEdge) => {
+      const from = String(e.from);
+      const to = String(e.to);
+      outCount.set(from, (outCount.get(from) || 0) + 1);
+      inCount.set(to, (inCount.get(to) || 0) + 1);
+      picked.push(e);
+    };
+
+    for (const e of unique) {
+      const conf = edgeConfidence(e);
+      const from = String(e.from);
+      const to = String(e.to);
+      const outN = outCount.get(from) || 0;
+      const inN = inCount.get(to) || 0;
+      const shouldForce = conf >= 0.58 || e.type === 'co_moves';
+      if ((outN < perNodeCap && inN < perNodeCap && conf >= minConfidence) || shouldForce) {
+        take(e);
+      }
+      if (picked.length >= maxDrawn) break;
+    }
+
+    // Guarantee enough structure even on low-confidence runs.
+    if (picked.length < Math.min(12, maxDrawn)) {
+      for (const e of unique) {
+        if (picked.some((x) => x.id === e.id)) continue;
+        const from = String(e.from);
+        const to = String(e.to);
+        const outN = outCount.get(from) || 0;
+        const inN = inCount.get(to) || 0;
+        if (outN >= perNodeCap + 2 || inN >= perNodeCap + 2) continue;
+        take(e);
+        if (picked.length >= Math.min(12, maxDrawn)) break;
+      }
+    }
+
+    // Keep selected edge visible even if normally filtered out.
+    if (selected.edgeId) {
+      const chosen = picked.some((e) => String(e.id) === selected.edgeId);
+      if (!chosen) {
+        const forced = unique.find((e) => String(e.id) === selected.edgeId) ?? edges.find((e) => String(e.id) === selected.edgeId);
+        if (forced) picked.push(forced);
+      }
+    }
+
+    // Keep top related edges visible while a node is selected.
+    const selectedRelated =
+      selected.nodeId
+        ? unique.filter((e) => String(e.from) === selected.nodeId || String(e.to) === selected.nodeId)
+        : [];
+    if (selectedRelated.length) {
+      for (const e of selectedRelated) {
+        if (picked.some((x) => x.id === e.id)) continue;
+        picked.push(e);
+      }
+    }
+
+    const dedup = new Map<string, GraphEdge>();
+    for (const e of picked) dedup.set(String(e.id), e);
+    const dedupList = Array.from(dedup.values());
+
+    if (selectedRelated.length) {
+      const relatedIds = new Set(selectedRelated.map((e) => String(e.id)));
+      const related = dedupList.filter((e) => relatedIds.has(String(e.id)));
+      const others = dedupList.filter((e) => !relatedIds.has(String(e.id)));
+      const ordered = [...related, ...others];
+      const limit = Math.max(maxDrawn + 10, related.length + 6);
+      return ordered.slice(0, limit);
+    }
+
+    return dedupList.slice(0, maxDrawn);
+  }, [edges, nodeById, nodes.length, selected.edgeId, selected.nodeId]);
+
+  useEffect(() => {
+    if (!viewportRef.current) return;
+    const el = viewportRef.current;
+    const content = contentRef.current;
+    updateCanvasSize();
+    const ro = new ResizeObserver((entries) => {
+      const entry = entries[0];
+      if (!entry) return;
+      const root = viewportRef.current;
+      if (!root) return;
+      const next = {
+        w: Math.max(320, Math.max(Math.round(entry.contentRect.width), Math.ceil(root.scrollWidth))),
+        h: Math.max(240, Math.max(Math.round(entry.contentRect.height), Math.ceil(root.scrollHeight))),
+      };
+      setSize((prev) => (prev.w === next.w && prev.h === next.h ? prev : next));
+    });
+    ro.observe(el);
+    if (content) ro.observe(content);
+    return () => ro.disconnect();
+  }, [updateCanvasSize]);
+
+  const computePositions = useCallback(() => {
+    const root = viewportRef.current;
+    if (!root) return;
+    const rootRect = root.getBoundingClientRect();
+    const sx = root.scrollLeft;
+    const sy = root.scrollTop;
+    const next: Record<string, NodePos> = {};
+    const els = root.querySelectorAll<HTMLElement>('[data-nodeid]');
+    els.forEach((el) => {
+      const id = el.dataset.nodeid;
+      if (!id) return;
+      const r = el.getBoundingClientRect();
+      const left = r.left - rootRect.left + sx;
+      const right = r.right - rootRect.left + sx;
+      const top = r.top - rootRect.top + sy;
+      const bottom = r.bottom - rootRect.top + sy;
+
+      next[id] = {
+        x: left + r.width / 2,
+        y: top + r.height / 2,
+        left,
+        right,
+        top,
+        bottom,
+      };
+    });
+    updateCanvasSize();
+    setPos(next);
+  }, [updateCanvasSize]);
+
+  const rafRef = useRef<number | null>(null);
+  const scheduleCompute = useCallback(() => {
+    if (rafRef.current) cancelAnimationFrame(rafRef.current);
+    rafRef.current = requestAnimationFrame(() => computePositions());
+  }, [computePositions]);
+
+  useEffect(() => {
+    scheduleCompute();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [nodes.length, edges.length, size.w, size.h]);
+
+  useEffect(() => {
+    scheduleCompute();
+  }, [scheduleCompute, selected.nodeId, selected.edgeId]);
+
+  useEffect(() => {
+    const root = viewportRef.current;
+    if (!root) return;
+    const onScroll = () => scheduleCompute();
+    root.addEventListener('scroll', onScroll, { passive: true });
+    window.addEventListener('resize', onScroll, { passive: true });
+    return () => {
+      root.removeEventListener('scroll', onScroll);
+      window.removeEventListener('resize', onScroll);
+    };
+  }, [scheduleCompute]);
+
+  const focusNodeId = selected.nodeId;
+  const focusEdgeId = selected.edgeId || hoveredEdgeId;
+  const hasFocus = Boolean(focusNodeId || focusEdgeId);
+
+  const selectedNodeConnections = useMemo(() => {
+    if (!focusNodeId) return null;
+    const center = nodeById.get(focusNodeId);
+    if (!center) return null;
+
+    const byNeighbor = new Map<
+      string,
+      {
+        id: string;
+        node: GraphNode;
+        edgeCount: number;
+        incoming: number;
+        outgoing: number;
+        strongest: number;
+        edgeTypes: Set<GraphEdge['type']>;
+      }
+    >();
+    const edgeTypeCounts: Record<GraphEdge['type'], number> = { mentions: 0, co_moves: 0, hypothesis: 0, same_story: 0 };
+
+    for (const edge of drawEdges) {
+      const from = String(edge.from);
+      const to = String(edge.to);
+      if (from !== focusNodeId && to !== focusNodeId) continue;
+      const neighborId = from === focusNodeId ? to : from;
+      const neighbor = nodeById.get(neighborId);
+      if (!neighbor) continue;
+
+      const row = byNeighbor.get(neighborId) || {
+        id: neighborId,
+        node: neighbor,
+        edgeCount: 0,
+        incoming: 0,
+        outgoing: 0,
+        strongest: 0,
+        edgeTypes: new Set<GraphEdge['type']>(),
+      };
+      row.edgeCount += 1;
+      if (from === focusNodeId) row.outgoing += 1;
+      else row.incoming += 1;
+      row.strongest = Math.max(row.strongest, edgeConfidence(edge));
+      row.edgeTypes.add(edge.type);
+      byNeighbor.set(neighborId, row);
+      edgeTypeCounts[edge.type] += 1;
+    }
+
+    const neighbors = Array.from(byNeighbor.values())
+      .map((item) => ({
+        ...item,
+        edgeTypes: Array.from(item.edgeTypes),
+      }))
+      .sort((a, b) => b.edgeCount - a.edgeCount || b.strongest - a.strongest || a.node.label.localeCompare(b.node.label));
+
+    const edgeCountTotal = neighbors.reduce((sum, n) => sum + n.edgeCount, 0);
+    return { center, neighbors, edgeCountTotal, edgeTypeCounts };
+  }, [drawEdges, focusNodeId, nodeById]);
+
+  const selectedEdgeSummary = useMemo(() => {
+    if (!focusEdgeId) return null;
+    const edge = drawEdges.find((e) => String(e.id) === focusEdgeId) || null;
+    if (!edge) return null;
+    const from = nodeById.get(String(edge.from));
+    const to = nodeById.get(String(edge.to));
+    if (!from || !to) return null;
+    return { edge, from, to };
+  }, [drawEdges, focusEdgeId, nodeById]);
+
+  const relatedNodeIds = useMemo(() => {
+    const out = new Set<string>();
+    if (selectedNodeConnections) {
+      out.add(String(selectedNodeConnections.center.id));
+      for (const n of selectedNodeConnections.neighbors) out.add(String(n.id));
+      return out;
+    }
+    if (selectedEdgeSummary) {
+      out.add(String(selectedEdgeSummary.from.id));
+      out.add(String(selectedEdgeSummary.to.id));
+      return out;
+    }
+    return out;
+  }, [selectedEdgeSummary, selectedNodeConnections]);
+
+  useEffect(() => {
+    if (!focusNodeId) return;
+    flowDebug('node.focus', {
+      nodeId: focusNodeId,
+      connectedNodes: selectedNodeConnections?.neighbors.length || 0,
+      connectedIds: (selectedNodeConnections?.neighbors || []).slice(0, 12).map((n) => n.id),
+      edgeCounts: selectedNodeConnections?.edgeTypeCounts || null,
+    });
+  }, [focusNodeId, selectedNodeConnections]);
+
+  useEffect(() => {
+    if (!focusEdgeId) return;
+    flowDebug('edge.focus', {
+      edgeId: focusEdgeId,
+      from: selectedEdgeSummary?.from.id || null,
+      to: selectedEdgeSummary?.to.id || null,
+      type: selectedEdgeSummary?.edge.type || null,
+    });
+  }, [focusEdgeId, selectedEdgeSummary]);
+
+  const paths = useMemo(() => {
+    const out: Array<{
+      id: string;
+      d: string;
+      stroke: string;
+      width: number;
+      dashed: boolean;
+      opacity: number;
+      title: string;
+      focused: boolean;
+      edgeType: GraphEdge['type'];
+    }> = [];
+
+    for (const e of drawEdges) {
+      const a = String(e.from);
+      const b = String(e.to);
+      const na = nodeById.get(a);
+      const nb = nodeById.get(b);
+      if (!na || !nb) continue;
+      const pa = pos[a];
+      const pb = pos[b];
+      if (!pa || !pb) continue;
+
+      let ai = FLOW_COL_BY_TYPE[na.type];
+      let bi = FLOW_COL_BY_TYPE[nb.type];
+      if (typeof ai !== 'number' || typeof bi !== 'number') continue;
+      const diff = Math.abs(ai - bi);
+      const isSameCol = diff === 0;
+      if (isSameCol) continue;
+      const conf = edgeConfidence(e);
+
+      let leftNode = na;
+      let rightNode = nb;
+      let leftPos = pa;
+      let rightPos = pb;
+      let reversed = false;
+      if (ai > bi) {
+        reversed = true;
+        leftNode = nb;
+        rightNode = na;
+        leftPos = pb;
+        rightPos = pa;
+        ai = FLOW_COL_BY_TYPE[leftNode.type] || 0;
+        bi = FLOW_COL_BY_TYPE[rightNode.type] || 1;
+      }
+
+      let x1 = leftPos.right - 6;
+      let y1 = leftPos.y;
+      let x2 = rightPos.left + 6;
+      let y2 = rightPos.y;
+      let c1x = x1 + 60;
+      let c1y = y1;
+      let c2x = x2 - 60;
+      let c2y = y2;
+
+      {
+        const laneDiff = Math.max(1, bi - ai);
+        const span = Math.max(12, x2 - x1);
+        const idealHandle = 56 + laneDiff * 18;
+        const maxHandle = Math.max(14, span / 2 - 10);
+        const dx = Math.max(14, Math.min(idealHandle, maxHandle));
+        const bundle = stableBucket(`${a}:${b}:${e.id}`, 5) - 2;
+        const yDelta = y2 - y1;
+        const groupOffset = Math.max(-16, Math.min(16, yDelta * 0.08));
+        const laneOffset = groupOffset + bundle * 2.8;
+        c1x = x1 + dx;
+        c1y = y1 + laneOffset;
+        c2x = x2 - dx;
+        c2y = y2 + laneOffset;
+        if (c2x <= c1x) {
+          const mid = (x1 + x2) / 2;
+          c1x = mid - 6;
+          c2x = mid + 6;
+        }
+      }
+
+      const d = `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${c1x.toFixed(1)} ${c1y.toFixed(1)}, ${c2x.toFixed(1)} ${c2y.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`;
+      const id = String(e.id);
+      const relatesToSelectedNode = focusNodeId ? a === focusNodeId || b === focusNodeId : false;
+      const focused = focusEdgeId ? id === focusEdgeId : relatesToSelectedNode;
+      const muted = hasFocus && !focused;
+      const width = 1 + conf * 1.6 + (focused ? 0.95 : 0);
+      const opacity = muted ? 0.11 : focused ? 0.98 : 0.72;
+
+      out.push({
+        id,
+        d,
+        stroke: edgeStroke(e),
+        width,
+        dashed: e.type === 'hypothesis' || isSameCol || reversed,
+        opacity,
+        title: `${leftNode.label} -> ${rightNode.label} (${e.type.replace('_', ' ')}, ${(conf * 100).toFixed(0)}%)`,
+        focused,
+        edgeType: e.type,
+      });
+    }
+    out.sort((a, b) => {
+      if (a.focused === b.focused) return 0;
+      return a.focused ? 1 : -1;
+    });
+    return out;
+  }, [drawEdges, focusEdgeId, focusNodeId, hasFocus, nodeById, pos]);
+
+  const edgeTypeCounts = useMemo(() => {
+    const out: Record<GraphEdge['type'], number> = { mentions: 0, co_moves: 0, hypothesis: 0, same_story: 0 };
+    for (const p of paths) out[p.edgeType] += 1;
+    return out;
+  }, [paths]);
+
+  return (
+    <div className={cn('relative overflow-hidden rounded-2xl border border-white/10 bg-black/25', className)}>
+      <div className="pointer-events-none absolute inset-0 grid-overlay opacity-70" />
+      <div
+        ref={viewportRef}
+        className={cn('relative w-full overflow-auto', viewportClassName ?? 'h-[320px] lg:h-[430px]')}
+      >
+        <svg
+          className="absolute left-0 top-0"
+          width={size.w}
+          height={size.h}
+          viewBox={`0 0 ${size.w} ${size.h}`}
+          onMouseLeave={() => setHoveredEdgeId(null)}
+        >
+          <defs>
+            <linearGradient id="flowFade" x1="0" x2="1">
+              <stop offset="0" stopColor="rgba(255,255,255,0.0)" />
+              <stop offset="0.25" stopColor="rgba(255,255,255,0.24)" />
+              <stop offset="0.85" stopColor="rgba(255,255,255,0.16)" />
+              <stop offset="1" stopColor="rgba(255,255,255,0.0)" />
+            </linearGradient>
+          </defs>
+          {paths.map((p) => (
+            <path
+              key={p.id}
+              d={p.d}
+              stroke={p.stroke}
+              strokeWidth={p.width}
+              fill="none"
+              strokeLinecap="round"
+              strokeDasharray={p.dashed ? '4 4' : undefined}
+              opacity={p.opacity}
+              className={cn('cursor-pointer transition-opacity', p.focused ? 'drop-shadow-[0_0_8px_rgba(255,255,255,0.24)]' : '')}
+              onMouseEnter={() => setHoveredEdgeId(p.id)}
+              onMouseLeave={() => setHoveredEdgeId((prev) => (prev === p.id ? null : prev))}
+              onClick={() => {
+                flowDebug('edge.click', { edgeId: p.id });
+                onSelectNode(null);
+                onSelectEdge(p.id);
+              }}
+            >
+              <title>{p.title}</title>
+            </path>
+          ))}
+        </svg>
+
+        <div ref={contentRef} className="relative min-w-[920px] p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Badge tone="blue" className="mono">
+                FLOW
+              </Badge>
+              <div className="text-xs text-white/55">Evidence grouped into narrative lanes.</div>
+            </div>
+            <div className="flex items-center gap-2 text-[11px] text-white/55">
+              <span className="rounded-full border border-white/10 bg-white/[0.03] px-2.5 py-1">
+                nodes <span className="mono text-white/75">{nodes.length}</span>
+              </span>
+              <span className="rounded-full border border-white/10 bg-white/[0.03] px-2.5 py-1">
+                edges <span className="mono text-white/75">{edges.length}</span>
+              </span>
+              {hasFocus ? (
+                <span className="rounded-full border border-[rgba(153,197,255,0.35)] bg-[rgba(0,102,255,0.12)] px-2.5 py-1 text-[rgba(153,197,255,0.95)]">
+                  focus on
+                </span>
+              ) : null}
+            </div>
+          </div>
+
+          <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px] text-white/50">
+            <span className="inline-flex items-center gap-1">
+              <span className="h-0 w-5 border-t border-white/45" /> mentions {edgeTypeCounts.mentions}
+            </span>
+            <span className="inline-flex items-center gap-1">
+              <span className="h-0 w-5 border-t border-[rgba(0,102,255,0.65)]" /> co-moves {edgeTypeCounts.co_moves}
+            </span>
+            <span className="inline-flex items-center gap-1">
+              <span className="h-0 w-5 border-t border-dashed border-[rgba(255,82,28,0.75)]" /> hypothesis {edgeTypeCounts.hypothesis}
+            </span>
+            <span className="inline-flex items-center gap-1">
+              <span className="h-0 w-5 border-t border-[rgba(20,184,166,0.75)]" /> same-story {edgeTypeCounts.same_story}
+            </span>
+          </div>
+
+          {selectedNodeConnections ? (
+            <div className="mt-3 rounded-2xl border border-[rgba(153,197,255,0.35)] bg-[rgba(0,102,255,0.08)] p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-xs text-white/75">
+                  <span className={cn('font-semibold', toneForNode(selectedNodeConnections.center.type).text)}>
+                    {selectedNodeConnections.center.label}
+                  </span>
+                  <span className="text-white/60">
+                    {' '}
+                    connected with {selectedNodeConnections.neighbors.length} node{selectedNodeConnections.neighbors.length === 1 ? '' : 's'} across{' '}
+                    {selectedNodeConnections.edgeCountTotal} visible link{selectedNodeConnections.edgeCountTotal === 1 ? '' : 's'}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="rounded-full border border-white/15 bg-white/[0.05] px-2.5 py-1 text-[11px] text-white/70 transition hover:text-white"
+                  onClick={() => {
+                    onSelectNode(null);
+                    onSelectEdge(null);
+                  }}
+                >
+                  Clear focus
+                </button>
+              </div>
+
+              <div className="mt-2 flex flex-wrap gap-2 text-[11px]">
+                {(Object.entries(selectedNodeConnections.edgeTypeCounts) as Array<[GraphEdge['type'], number]>)
+                  .filter(([, count]) => count > 0)
+                  .map(([type, count]) => (
+                    <span key={type} className="rounded-full border border-white/12 bg-white/[0.05] px-2.5 py-1 text-white/70">
+                      {edgeTypeLabel(type)} {count}
+                    </span>
+                  ))}
+              </div>
+
+              <div className="mt-2 flex flex-wrap gap-2">
+                {selectedNodeConnections.neighbors.slice(0, 16).map((item) => {
+                  const tone = toneForNode(item.node.type);
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      className={cn(
+                        'inline-flex items-center gap-2 rounded-full border px-2.5 py-1 text-left text-[11px] transition hover:bg-white/[0.1]',
+                        tone.border,
+                        tone.bg,
+                        tone.text,
+                      )}
+                      onClick={() => {
+                        onSelectNode(item.id);
+                        onSelectEdge(null);
+                      }}
+                      title={`${item.node.label} (${item.edgeCount} link${item.edgeCount === 1 ? '' : 's'})`}
+                    >
+                      <span className="max-w-[180px] truncate">{item.node.label}</span>
+                      <span className="mono text-[10px] text-white/55">{item.edgeCount}</span>
+                    </button>
+                  );
+                })}
+                {selectedNodeConnections.neighbors.length > 16 ? (
+                  <span className="rounded-full border border-white/12 bg-white/[0.04] px-2.5 py-1 text-[11px] text-white/55">
+                    +{selectedNodeConnections.neighbors.length - 16} more
+                  </span>
+                ) : null}
+              </div>
+            </div>
+          ) : selectedEdgeSummary ? (
+            <div className="mt-3 rounded-2xl border border-white/12 bg-white/[0.04] p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-xs text-white/75">
+                  <span className={cn('font-semibold', toneForNode(selectedEdgeSummary.from.type).text)}>{selectedEdgeSummary.from.label}</span>
+                  <span className="mx-2 text-white/40">→</span>
+                  <span className={cn('font-semibold', toneForNode(selectedEdgeSummary.to.type).text)}>{selectedEdgeSummary.to.label}</span>
+                  <span className="text-white/55">
+                    {' '}
+                    {edgeTypeLabel(selectedEdgeSummary.edge.type)} · {(edgeConfidence(selectedEdgeSummary.edge) * 100).toFixed(0)}%
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="rounded-full border border-white/15 bg-white/[0.05] px-2.5 py-1 text-[11px] text-white/70 transition hover:text-white"
+                  onClick={() => {
+                    onSelectEdge(null);
+                    onSelectNode(null);
+                  }}
+                >
+                  Clear focus
+                </button>
+              </div>
+            </div>
+          ) : null}
+
+          <div className="mt-4 grid grid-cols-2 gap-4">
+            {cols.map((col) => (
+              <div key={col.type} className="rounded-2xl border border-white/10 bg-black/15 p-3">
+                <div className="flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-2 text-xs font-semibold tracking-wide text-white/70">
+                    <span className="text-white/60">{col.icon}</span>
+                    {col.label}
+                  </div>
+                  <Badge className="mono">{col.items.length}</Badge>
+                </div>
+                <div className="mt-2 space-y-2">
+                  {col.items.length === 0 ? (
+                    <div className="rounded-xl border border-white/10 bg-white/[0.03] px-3 py-2 text-sm text-white/60">
+                      None
+                    </div>
+                  ) : (
+                    col.items.slice(0, 24).map((n, idx, arr) => {
+                      const id = String(n.id);
+                      const tone = toneForNode(n.type);
+                      const sel = selected.nodeId === id;
+                      const related = relatedNodeIds.has(id);
+                      const muted = hasFocus && !related;
+                      const rawGroupLabel = col.type === 'event' ? eventPrimaryEntityLabelById.get(id) || 'Ungrouped' : null;
+                      const groupLabel = rawGroupLabel && !isLowSignalGroupLabel(rawGroupLabel) ? rawGroupLabel : null;
+                      const prevRawGroupLabel =
+                        col.type === 'event' && idx > 0
+                          ? eventPrimaryEntityLabelById.get(String(arr[idx - 1]?.id || '')) || 'Ungrouped'
+                          : null;
+                      const prevGroupLabel =
+                        prevRawGroupLabel && !isLowSignalGroupLabel(prevRawGroupLabel) ? prevRawGroupLabel : null;
+                      const showGroupHeader = col.type === 'event' && groupLabel && (idx === 0 || groupLabel !== prevGroupLabel);
+                      return (
+                        <div key={id} className="space-y-1">
+                          {showGroupHeader ? (
+                            <div className="px-1 text-[10px] font-semibold uppercase tracking-[0.08em] text-white/45">{groupLabel}</div>
+                          ) : null}
+                          <div
+                            data-nodeid={id}
+                            className={cn(
+                              'flex w-full items-center gap-1 rounded-full border px-1 py-1 text-left text-sm transition',
+                              tone.border,
+                              tone.bg,
+                              sel ? 'ring-2 ring-white/30 shadow-[0_0_0_1px_rgba(255,255,255,0.14)]' : 'hover:bg-white/[0.06]',
+                              muted ? 'opacity-35' : '',
+                            )}
+                          >
+                            <button
+                              type="button"
+                              className="min-w-0 flex-1 rounded-full px-2 py-1.5 text-left"
+                              onClick={() => {
+                                setHoveredEdgeId(null);
+                                flowDebug('pill.click', { nodeId: id, label: n.label, type: n.type });
+                                onSelectNode(id);
+                                onSelectEdge(null);
+                              }}
+                              title={n.label}
+                            >
+                              <div className="flex items-center justify-between gap-3">
+                                <div className={cn('truncate font-semibold', tone.text)}>{n.label}</div>
+                                {hasFocus && related && !sel ? <div className="mono text-[10px] text-white/50">linked</div> : null}
+                              </div>
+                            </button>
+                            <button
+                              type="button"
+                              className="grid h-7 w-7 shrink-0 place-items-center rounded-full border border-white/12 bg-white/[0.04] text-white/55 transition hover:text-white"
+                              title={`Open ${n.label} in inspector`}
+                              onClick={() => {
+                                setHoveredEdgeId(null);
+                                flowDebug('pill.inspect.click', { nodeId: id, label: n.label, type: n.type });
+                                onSelectNode(id);
+                                onSelectEdge(null);
+                                onInspectNode?.(id);
+                              }}
+                            >
+                              <ArrowRight className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })
+                  )}
+                  {col.items.length > 24 ? (
+                    <div className="rounded-xl border border-white/10 bg-white/[0.03] px-3 py-2 text-[11px] text-white/55">
+                      Showing top 24. Use Graph for the full set.
+                    </div>
+                  ) : null}
+                </div>
+              </div>
+            ))}
+          </div>
+
+          <div className="mt-3 text-[11px] text-white/45">
+            Tip: click a pill to highlight connected routes (no inspector jump), or click a line to focus that exact edge.
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
